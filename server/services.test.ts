@@ -1,13 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { formatGeminiError, sanitizeHistory } from "./aiEngine.ts";
+import { formatGeminiError, getGeminiClients, sanitizeHistory } from "./aiEngine.ts";
+import { resolveGeminiApiKey } from "./env.ts";
 import {
   buildFallbackSources,
   cleanSearchQuery,
   extractGroundingSources,
 } from "./searchService.ts";
 
-test("formatGeminiError maps upstream quota/auth codes to safe Arabic messages without leaking internals", () => {
+test("formatGeminiError maps upstream quota/auth/timeout/network codes to safe Arabic messages without leaking internals", () => {
   const err429 = formatGeminiError(new Error("ApiError 429 RESOURCE_EXHAUSTED key=secret"));
   assert.equal(err429.status, 429);
   assert.equal(err429.message.includes("secret"), false);
@@ -16,9 +17,55 @@ test("formatGeminiError maps upstream quota/auth codes to safe Arabic messages w
   assert.equal(err403.status, 403);
   assert.equal(err403.message.includes("AIzaFake"), false);
 
+  const err504 = formatGeminiError(new Error("TimeoutError: request timed out"));
+  assert.equal(err504.status, 504);
+
+  const err502 = formatGeminiError(new Error("fetch failed: ECONNRESET"));
+  assert.equal(err502.status, 502);
+
   const err500 = formatGeminiError(new Error("Unexpected internal stack trace"));
   assert.equal(err500.status, 500);
   assert.equal(err500.message.includes("stack"), false);
+});
+
+test("resolveGeminiApiKey and getGeminiClients handle GEMINI_API_KEY, GOOGLE_API_KEY fallback, quotes, placeholders, and non-sticky caching", () => {
+  const origGemini = process.env.GEMINI_API_KEY;
+  const origGoogle = process.env.GOOGLE_API_KEY;
+
+  try {
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GOOGLE_API_KEY;
+    assert.equal(resolveGeminiApiKey(), null);
+    assert.equal(getGeminiClients(), null);
+
+    process.env.GEMINI_API_KEY = "MY_GEMINI_API_KEY";
+    assert.equal(resolveGeminiApiKey(), null);
+
+    process.env.GOOGLE_API_KEY = '  "test_google_key_value"  ';
+    const googleRes = resolveGeminiApiKey();
+    assert.deepEqual(googleRes, {
+      key: "test_google_key_value",
+      source: "GOOGLE_API_KEY",
+    });
+    const googleClients = getGeminiClients();
+    assert.ok(googleClients);
+    assert.equal(googleClients.keySource, "GOOGLE_API_KEY");
+
+    process.env.GEMINI_API_KEY = "  test_gemini_key_value  ";
+    const geminiRes = resolveGeminiApiKey();
+    assert.deepEqual(geminiRes, {
+      key: "test_gemini_key_value",
+      source: "GEMINI_API_KEY",
+    });
+    const geminiClients = getGeminiClients();
+    assert.ok(geminiClients);
+    assert.equal(geminiClients.keySource, "GEMINI_API_KEY");
+  } finally {
+    if (origGemini === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = origGemini;
+    if (origGoogle === undefined) delete process.env.GOOGLE_API_KEY;
+    else process.env.GOOGLE_API_KEY = origGoogle;
+  }
 });
 
 test("sanitizeHistory filters invalid items, trims text, and caps history length", () => {

@@ -1,4 +1,5 @@
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
+import { resolveGeminiApiKey } from "./env.ts";
 import {
   buildFallbackSources,
   extractGroundingSources,
@@ -9,6 +10,7 @@ import type { GroundedSource, HistoryTurn, WikiSearchResult } from "./types.ts";
 export interface GeminiClients {
   ai: GoogleGenAI;
   ttsAi: GoogleGenAI;
+  keySource: "GEMINI_API_KEY" | "GOOGLE_API_KEY";
 }
 
 export const KAI_SYSTEM_INSTRUCTION = `أنت "كاي" (Kai)، المساعد الذكي لتطبيق "رفيق".
@@ -19,23 +21,23 @@ export const KAI_SYSTEM_INSTRUCTION = `أنت "كاي" (Kai)، المساعد ا
 - إذا سُئلت من أنت، عرّف بنفسك كـ "كاي"، رفيقك الذكي في تطبيق رفيق، القادر على المحادثة الصوتية والنصية والبحث في الويب.
 - لا تذكر نماذج ذكاء اصطناعي داخلية أو تفاصيل برمجية ما لم يُطلب ذلك.`;
 
-let cachedClients: GeminiClients | null | undefined;
+let cachedEntry: { key: string; clients: GeminiClients } | null = null;
 let searchToolBlockedUntil = 0;
 
 export function getGeminiClients(): GeminiClients | null {
-  if (cachedClients !== undefined) {
-    return cachedClients;
-  }
-
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
-    cachedClients = null;
+  const resolved = resolveGeminiApiKey();
+  if (!resolved) {
     return null;
   }
 
+  if (cachedEntry && cachedEntry.key === resolved.key) {
+    return cachedEntry.clients;
+  }
+
   const ai = new GoogleGenAI({
-    apiKey,
+    apiKey: resolved.key,
     httpOptions: {
+      timeout: 30_000,
       headers: {
         "User-Agent": "aistudio-build",
       },
@@ -44,24 +46,28 @@ export function getGeminiClients(): GeminiClients | null {
 
   // Dedicated v1beta client required for Gemini 3.8 TTS speechMetadata / speechConfig
   const ttsAi = new GoogleGenAI({
-    apiKey,
+    apiKey: resolved.key,
     apiVersion: "v1beta",
     httpOptions: {
+      timeout: 30_000,
       headers: {
         "User-Agent": "aistudio-build",
       },
     },
   });
 
-  cachedClients = { ai, ttsAi };
-  return cachedClients;
+  const clients: GeminiClients = { ai, ttsAi, keySource: resolved.source };
+  cachedEntry = { key: resolved.key, clients };
+  return clients;
 }
 
 export function formatGeminiError(err: unknown): {
   status: number;
   message: string;
 } {
-  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const rawUnsafe = err instanceof Error ? err.message : String(err ?? "");
+  const raw = rawUnsafe.replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED]");
+
   if (raw.includes("429") || raw.includes("RESOURCE_EXHAUSTED")) {
     return {
       status: 429,
@@ -79,14 +85,39 @@ export function formatGeminiError(err: unknown): {
     return {
       status: 403,
       message:
-        "مفتاح Gemini API لا يملك الصلاحية المطلوبة. يرجى التحقق من المفتاح في Settings > Secrets.",
+        "مفتاح Gemini API لا يملك الصلاحية المطلوبة. يرجى التحقق من المفتاح في إعدادات المتغيرات.",
     };
   }
   if (raw.includes("400") || raw.includes("API_KEY_INVALID")) {
     return {
       status: 400,
       message:
-        "مفتاح Gemini API غير صالح. يرجى مراجعة الإعدادات في Settings > Secrets.",
+        "مفتاح Gemini API غير صالح. يرجى مراجعة GEMINI_API_KEY في إعدادات المتغيرات.",
+    };
+  }
+  if (
+    raw.includes("AbortError") ||
+    raw.includes("TimeoutError") ||
+    raw.includes("ETIMEDOUT") ||
+    raw.toLowerCase().includes("timed out") ||
+    raw.toLowerCase().includes("timeout")
+  ) {
+    return {
+      status: 504,
+      message:
+        "انتهت مهلة الاتصال بخدمة الذكاء الاصطناعي. يرجى المحاولة مرة أخرى.",
+    };
+  }
+  if (
+    raw.includes("ECONNRESET") ||
+    raw.includes("ENOTFOUND") ||
+    raw.includes("EAI_AGAIN") ||
+    raw.includes("fetch failed")
+  ) {
+    return {
+      status: 502,
+      message:
+        "تعذر الوصول إلى خادم Gemini حالياً بسبب مشكلة شبكة مؤقتة. حاول مجدداً.",
     };
   }
   return {
@@ -122,13 +153,15 @@ export function sanitizeHistory(
 export function openChatStreamForModel(
   ai: GoogleGenAI,
   model: string,
-  contents: Array<{ role: "user" | "model"; parts: Array<{ text: string }> }>
+  contents: Array<{ role: "user" | "model"; parts: Array<{ text: string }> }>,
+  abortSignal?: AbortSignal
 ) {
   return ai.models.generateContentStream({
     model,
     contents,
     config: {
       systemInstruction: KAI_SYSTEM_INSTRUCTION,
+      ...(abortSignal ? { abortSignal } : {}),
       ...(model === "gemini-4-hydrogen"
         ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
         : { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }),
@@ -140,7 +173,8 @@ export async function generateChatWithFallback(
   ai: GoogleGenAI,
   contents: Array<{ role: "user" | "model"; parts: Array<{ text: string }> }>,
   useSearch: boolean,
-  latestUserMessage: string
+  latestUserMessage: string,
+  abortSignal?: AbortSignal
 ): Promise<{
   replyText: string;
   sources: GroundedSource[];
@@ -162,6 +196,7 @@ export async function generateChatWithFallback(
       contents: turnContents,
       config: {
         systemInstruction: KAI_SYSTEM_INSTRUCTION,
+        ...(abortSignal ? { abortSignal } : {}),
         ...(model === "gemini-4-hydrogen"
           ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
           : { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }),

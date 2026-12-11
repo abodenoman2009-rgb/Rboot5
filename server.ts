@@ -1,9 +1,11 @@
-import "dotenv/config";
+import "./server/env.ts";
 import express from "express";
+import type { NextFunction, Request, Response } from "express";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer, WebSocket } from "ws";
+import { getSafeEnvDiagnostics } from "./server/env.ts";
 import {
   formatGeminiError,
   generateChatWithFallback,
@@ -83,7 +85,8 @@ async function streamTurnOverWebSocket(
     sendWsJson(ws, {
       type: "error",
       turnId: params.turnId,
-      error: "مفتاح Gemini API غير مُعدّ في متغيرات البيئة.",
+      error:
+        "مفتاح Gemini API غير مُعدّ في متغيرات البيئة (GEMINI_API_KEY أو GOOGLE_API_KEY).",
     });
     return;
   }
@@ -263,7 +266,12 @@ async function streamTurnOverWebSocket(
     for (const model of modelsToTry) {
       if (signal.aborted) return;
       try {
-        const stream = await openChatStreamForModel(clients.ai, model, contents);
+        const stream = await openChatStreamForModel(
+          clients.ai,
+          model,
+          contents,
+          signal
+        );
         for await (const chunk of stream) {
           if (signal.aborted) return;
           const delta = chunk.text || "";
@@ -405,18 +413,20 @@ async function startServer() {
   app.get("/api/health", (_req, res) => {
     const clients = getGeminiClients();
     const tts = getTtsHealth();
+    const envInfo = getSafeEnvDiagnostics();
     res.json({
       status: clients ? "ready" : "degraded",
       uptimeSec: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000),
-      environment: process.env.NODE_ENV || "development",
+      environment: envInfo.nodeEnv,
       services: {
         ai: clients ? "configured" : "missing_key",
+        keySource: envInfo.keySource,
         tts,
         wsConnections: activeSockets.size,
         search: "wikipedia_and_google",
         database: {
           provider: "postgresql",
-          configured: Boolean(process.env.DATABASE_URL),
+          configured: envInfo.hasDatabaseUrl,
           clientPersistence: "localStorage",
         },
       },
@@ -429,7 +439,7 @@ async function startServer() {
       if (!clients) {
         res.status(503).json({
           error:
-            "مفتاح Gemini API غير مُعدّ في متغيرات البيئة. يرجى إضافته في Settings > Secrets.",
+            "مفتاح Gemini API غير مُعدّ في متغيرات البيئة (GEMINI_API_KEY أو GOOGLE_API_KEY).",
         });
         return;
       }
@@ -453,12 +463,28 @@ async function startServer() {
         { role: "user" as const, parts: [{ text: message }] },
       ];
 
-      const { replyText, sources, searchNote } = await generateChatWithFallback(
-        clients.ai,
-        contents,
-        useSearch,
-        message
-      );
+      const abortController = new AbortController();
+      const timeoutId = setTimeout(() => abortController.abort(new Error("TimeoutError")), 35_000);
+      req.on("close", () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      });
+
+      let result;
+      try {
+        result = await generateChatWithFallback(
+          clients.ai,
+          contents,
+          useSearch,
+          message,
+          abortController.signal
+        );
+      } finally {
+        clearTimeout(timeoutId);
+      }
+
+      const { replyText, sources, searchNote } = result;
 
       if (!replyText) {
         res.status(502).json({
@@ -473,6 +499,7 @@ async function startServer() {
         searchNote,
       });
     } catch (err) {
+      if (res.headersSent) return;
       const formatted = formatGeminiError(err);
       console.warn("Chat API notice:", formatted.status);
       res.status(formatted.status).json({
@@ -499,7 +526,11 @@ async function startServer() {
       );
       res.json(result);
     } catch {
-      res.json({ fallback: true, reason: "unavailable" });
+      res.json({
+        fallback: true,
+        reason: "unavailable",
+        message: "تعذر تشغيل الصوت الطبيعي عالي الجودة مؤقتاً.",
+      });
     }
   });
 
@@ -508,7 +539,8 @@ async function startServer() {
       const clients = getGeminiClients();
       if (!clients) {
         res.status(503).json({
-          error: "مفتاح Gemini API غير مُعدّ.",
+          error:
+            "مفتاح Gemini API غير مُعدّ في متغيرات البيئة (GEMINI_API_KEY أو GOOGLE_API_KEY).",
         });
         return;
       }
@@ -540,6 +572,24 @@ async function startServer() {
       res.status(formatted.status).json({ error: formatted.message });
     }
   });
+
+  app.use("/api", (_req, res) => {
+    res.status(404).json({ error: "نقطة النهاية المطلوبة غير موجودة." });
+  });
+
+  app.use(
+    (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+      if (res.headersSent) return;
+      const isJsonSyntax =
+        err instanceof SyntaxError && "status" in err && err.status === 400;
+      if (isJsonSyntax) {
+        res.status(400).json({ error: "صيغة البيانات المرسلة غير صالحة." });
+        return;
+      }
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  );
 
   if (process.env.NODE_ENV !== "production") {
     const { createServer: createViteServer } = await import("vite");
@@ -658,7 +708,8 @@ async function startServer() {
             sendWsJson(ws, {
               type: "error",
               turnId,
-              error: "مفتاح Gemini API غير مُعدّ.",
+              error:
+                "مفتاح Gemini API غير مُعدّ في متغيرات البيئة (GEMINI_API_KEY أو GOOGLE_API_KEY).",
             });
             return;
           }
