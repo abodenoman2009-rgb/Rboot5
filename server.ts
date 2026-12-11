@@ -13,6 +13,7 @@ import {
   openChatStreamForModel,
   sanitizeHistory,
   transcribeArabicAudio,
+  verifyGeminiConnection,
 } from "./server/aiEngine.ts";
 import {
   buildFallbackSources,
@@ -303,7 +304,9 @@ async function streamTurnOverWebSocket(
         const parsed = formatGeminiError(err);
         if (
           fullText.length === 0 &&
-          (parsed.status === 429 || parsed.status === 503)
+          (parsed.status === 429 ||
+            parsed.status === 503 ||
+            parsed.status === 404)
         ) {
           continue;
         }
@@ -410,10 +413,13 @@ async function startServer() {
 
   const activeSockets = new Set<WebSocket>();
 
-  app.get("/api/health", (_req, res) => {
+  app.get("/api/health", async (req, res) => {
     const clients = getGeminiClients();
     const tts = getTtsHealth();
     const envInfo = getSafeEnvDiagnostics();
+    const shouldProbeAi = req.query.probe === "ai";
+    const aiProbe = shouldProbeAi ? await verifyGeminiConnection(9000) : undefined;
+
     res.json({
       status: clients ? "ready" : "degraded",
       uptimeSec: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000),
@@ -421,13 +427,15 @@ async function startServer() {
       services: {
         ai: clients ? "configured" : "missing_key",
         keySource: envInfo.keySource,
+        dualKeyConflict: envInfo.dualKeyConflict,
+        ...(aiProbe ? { aiProbe } : {}),
         tts,
         wsConnections: activeSockets.size,
         search: "wikipedia_and_google",
         database: {
-          provider: "postgresql",
-          configured: envInfo.hasDatabaseUrl,
-          clientPersistence: "localStorage",
+          provider: "firestore",
+          configured: true,
+          postgresqlEnvConfigured: envInfo.hasDatabaseUrl,
         },
       },
     });
@@ -771,7 +779,10 @@ async function startServer() {
   });
 
   httpServer.listen(PORT, "0.0.0.0", () => {
-    console.log(`Rafeeq server running on http://localhost:${PORT}`);
+    const envInfo = getSafeEnvDiagnostics();
+    console.log(
+      `Rafeeq server listening on 0.0.0.0:${PORT} (env=${envInfo.nodeEnv}, ai=${envInfo.configured ? envInfo.keySource : "missing_key"})`
+    );
   });
 }
 

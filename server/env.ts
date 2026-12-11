@@ -56,12 +56,15 @@ export function resolveGeminiApiKey(): ResolvedGeminiKey | null {
 }
 
 export function getSafeEnvDiagnostics() {
+  const geminiKey = normalizeEnvSecret(process.env.GEMINI_API_KEY);
+  const googleKey = normalizeEnvSecret(process.env.GOOGLE_API_KEY);
   const resolved = resolveGeminiApiKey();
   return {
     configured: Boolean(resolved),
     keySource: (resolved?.source ?? "none") as GeminiKeySource,
+    dualKeyConflict: Boolean(geminiKey && googleKey && geminiKey !== googleKey),
     port: Number(process.env.PORT || 3000),
     nodeEnv: process.env.NODE_ENV || "development",
-    hasDatabaseUrl: Boolean(process.env.DATABASE_URL),
+    hasDatabaseUrl: Boolean(normalizeEnvSecret(process.env.DATABASE_URL)),
   };
 }

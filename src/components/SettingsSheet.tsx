@@ -1,11 +1,20 @@
-import type { ChangeEvent } from "react";
-import { ImagePlus, RotateCcw, X } from "lucide-react";
+import { useState, type ChangeEvent } from "react";
+import { Cloud, ImagePlus, LogOut, RotateCcw, X } from "lucide-react";
 import type { AppSettings, BackdropId, SpeechRate, VoiceType } from "../types";
 import { BACKDROP_PRESETS } from "../utils/chatLogic";
 
 interface SettingsSheetProps {
   open: boolean;
   settings: AppSettings;
+  authUser?: {
+    uid: string;
+    email: string | null;
+    displayName: string | null;
+  } | null;
+  authBusy?: boolean;
+  authError?: string | null;
+  onSignIn?: () => void;
+  onSignOut?: () => void;
   onClose: () => void;
   onVoiceChange: (voice: VoiceType) => void;
   onSpeedChange: (rate: SpeechRate) => void;
@@ -23,6 +32,11 @@ const SPEED_OPTIONS: Array<{ rate: SpeechRate; label: string }> = [
 export function SettingsSheet({
   open,
   settings,
+  authUser,
+  authBusy = false,
+  authError = null,
+  onSignIn,
+  onSignOut,
   onClose,
   onVoiceChange,
   onSpeedChange,
@@ -30,11 +44,22 @@ export function SettingsSheet({
   onBackdropChange,
   onCustomBackdropUpload,
 }: SettingsSheetProps) {
+  const [uploadError, setUploadError] = useState<string | null>(null);
+
   if (!open) return null;
 
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      setUploadError("يرجى اختيار ملف صورة صالح.");
+      return;
+    }
+    if (file.size > 3 * 1024 * 1024) {
+      setUploadError("حجم الصورة كبير جداً. الحد الأقصى 3 ميجابايت.");
+      return;
+    }
+    setUploadError(null);
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === "string") {
@@ -64,7 +89,50 @@ export function SettingsSheet({
           </button>
         </div>
 
-        <div className="space-y-5 px-5 py-5">
+        <div className="max-h-[75dvh] overflow-y-auto space-y-5 px-5 py-5">
+          {/* Cloud Sync Account */}
+          {(onSignIn || onSignOut) && (
+            <div className="border-b border-white/10 pb-4 space-y-2">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <span className="flex items-center gap-1.5 text-sm text-white/90 font-medium">
+                    <Cloud className="w-4 h-4 text-[#1f8bff] shrink-0" aria-hidden="true" />
+                    <span>المزامنة السحابية</span>
+                  </span>
+                  <span className="block truncate text-xs text-white/55">
+                    {authUser
+                      ? authUser.displayName || authUser.email || "حساب متصل"
+                      : "سجّل الدخول لحفظ محادثاتك وإعداداتك عبر الأجهزة"}
+                  </span>
+                </div>
+
+                {authUser ? (
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={onSignOut}
+                    className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-3.5 py-1.5 text-xs font-medium text-white/85 hover:bg-white/10 disabled:opacity-50 cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>خروج</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={onSignIn}
+                    className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-full bg-[#1f8bff] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#3397ff] disabled:opacity-50 transition-colors cursor-pointer"
+                  >
+                    <span>{authBusy ? "جارٍ الدخول..." : "دخول Google"}</span>
+                  </button>
+                )}
+              </div>
+              {authError && (
+                <p className="text-xs text-rose-300">{authError}</p>
+              )}
+            </div>
+          )}
+
           {/* Voice Persona */}
           <div className="flex items-center justify-between gap-3">
             <span className="text-sm text-white/80">نوع الصوت</span>
@@ -211,6 +279,9 @@ export function SettingsSheet({
                 </button>
               )}
             </div>
+            {uploadError && (
+              <p className="text-xs text-rose-300">{uploadError}</p>
+            )}
           </div>
         </div>
       </div>

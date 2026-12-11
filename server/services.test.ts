@@ -17,6 +17,17 @@ test("formatGeminiError maps upstream quota/auth/timeout/network codes to safe A
   assert.equal(err403.status, 403);
   assert.equal(err403.message.includes("AIzaFake"), false);
 
+  const errInvalidKey = formatGeminiError(new Error("400 API_KEY_INVALID"));
+  assert.equal(errInvalidKey.status, 400);
+  assert.ok(errInvalidKey.message.includes("GEMINI_API_KEY"));
+
+  const errBadArg = formatGeminiError(new Error("400 INVALID_ARGUMENT bad mime"));
+  assert.equal(errBadArg.status, 400);
+  assert.equal(errBadArg.message.includes("GEMINI_API_KEY"), false);
+
+  const err404 = formatGeminiError(new Error("404 NOT_FOUND model missing"));
+  assert.equal(err404.status, 404);
+
   const err504 = formatGeminiError(new Error("TimeoutError: request timed out"));
   assert.equal(err504.status, 504);
 

@@ -11,9 +11,22 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
+import type { User } from "firebase/auth";
 import { CompanionFigure } from "./components/CompanionFigure";
 import { ConversationSheet } from "./components/ConversationSheet";
 import { SettingsSheet } from "./components/SettingsSheet";
+import {
+  createConversationWithMessages,
+  loadLatestConversation,
+  loadUserPreferences,
+  recordUsageLog,
+  saveUserPreferences,
+  signInWithGooglePopup,
+  signOutUser,
+  subscribeAuthState,
+  syncUserProfile,
+  upsertConversationMessage,
+} from "./firebase";
 import type {
   AppSettings,
   ChatMessage,
@@ -130,6 +143,10 @@ export default function App() {
   const [quickMenuOpen, setQuickMenuOpen] = useState(false);
   const [controlsCollapsed, setControlsCollapsed] = useState(false);
 
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
   const inputRef = useRef<HTMLInputElement | null>(null);
   const figureHostRef = useRef<HTMLDivElement | null>(null);
   const messagesRef = useRef<ChatMessage[]>(messages);
@@ -138,6 +155,10 @@ export default function App() {
   const isHandsFreeRef = useRef(false);
   const isLoadingRef = useRef(false);
   const successTimerRef = useRef<number | null>(null);
+  const authUidRef = useRef<string | null>(null);
+  const activeConvIdRef = useRef<string>(`conv-${Date.now()}`);
+  const lastSavedPrefsJsonRef = useRef<string>("");
+  const turnStartedAtRef = useRef<number>(Date.now());
 
   // Persistent WebSocket & request priority state
   const wsRef = useRef<WebSocket | null>(null);
@@ -236,6 +257,125 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [messages, settings]);
+
+  const persistMessageCloud = useCallback((msg: ChatMessage, countHint?: number) => {
+    const uid = authUidRef.current;
+    if (!uid) return;
+    const convId = activeConvIdRef.current;
+    const list = messagesRef.current;
+    const firstUser = list.find((m) => m.sender === "user" && m.text.trim());
+    const title = firstUser?.text.trim() || (msg.sender === "user" ? msg.text.trim() : "محادثة مع رفيق");
+    void upsertConversationMessage(
+      uid,
+      convId,
+      msg,
+      title,
+      countHint ?? Math.max(list.length, 1)
+    ).catch((err) => {
+      console.warn("Cloud message sync skipped:", err instanceof Error ? err.message : err);
+    });
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = subscribeAuthState((user) => {
+      setAuthUser(user);
+      authUidRef.current = user?.emailVerified ? user.uid : null;
+      if (!user || !user.emailVerified) {
+        return;
+      }
+
+      void (async () => {
+        try {
+          await syncUserProfile(user);
+          const remotePrefs = await loadUserPreferences(user.uid);
+          if (remotePrefs) {
+            const merged: AppSettings = {
+              ...settingsRef.current,
+              ...remotePrefs,
+            };
+            lastSavedPrefsJsonRef.current = JSON.stringify({
+              characterForm: merged.characterForm,
+              voiceType: merged.voiceType,
+              speechRate: merged.speechRate,
+              autoSpeak: merged.autoSpeak,
+              useSearch: merged.useSearch,
+              backdropId: merged.backdropId,
+            });
+            setSettings(merged);
+          } else {
+            await saveUserPreferences(user.uid, settingsRef.current);
+          }
+
+          const latestConv = await loadLatestConversation(user.uid);
+          if (latestConv && latestConv.messages.length > 0) {
+            activeConvIdRef.current = latestConv.conversationId;
+            setMessages(latestConv.messages);
+          } else {
+            const localMsgs = messagesRef.current;
+            const hasUserMessages = localMsgs.some((m) => m.sender === "user");
+            if (hasUserMessages) {
+              await createConversationWithMessages(
+                user.uid,
+                activeConvIdRef.current,
+                localMsgs
+              );
+            }
+          }
+        } catch (err) {
+          console.warn(
+            "Cloud profile/history sync notice:",
+            err instanceof Error ? err.message : err
+          );
+        }
+      })();
+    });
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    if (!authUser || !authUser.emailVerified) return;
+    const comparable = JSON.stringify({
+      characterForm: settings.characterForm,
+      voiceType: settings.voiceType,
+      speechRate: settings.speechRate,
+      autoSpeak: settings.autoSpeak,
+      useSearch: settings.useSearch,
+      backdropId: settings.backdropId,
+    });
+    if (comparable === lastSavedPrefsJsonRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      lastSavedPrefsJsonRef.current = comparable;
+      void saveUserPreferences(authUser.uid, settings).catch((err) => {
+        console.warn("Cloud settings sync notice:", err instanceof Error ? err.message : err);
+      });
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [authUser, settings]);
+
+  const handleSignIn = useCallback(async () => {
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      await signInWithGooglePopup();
+    } catch {
+      setAuthError("تعذر إتمام تسجيل الدخول. تأكد من السماح بالنوافذ المنبثقة ثم حاول مجدداً.");
+    } finally {
+      setAuthBusy(false);
+    }
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      await signOutUser();
+    } catch {
+      setAuthError("حدث خطأ أثناء تسجيل الخروج.");
+    } finally {
+      setAuthBusy(false);
+    }
+  }, []);
 
   const triggerSuccessFlash = useCallback(() => {
     if (successTimerRef.current !== null) {
@@ -403,7 +543,7 @@ export default function App() {
         }
 
         if (res.ok) {
-          const data = (await res.json()) as {
+          const data = (await res.json().catch(() => ({}))) as {
             audioBase64?: string;
             mimeType?: string;
             clips?: Array<{ audioBase64: string; mimeType: string }>;
@@ -513,13 +653,14 @@ export default function App() {
           if (msg.type === "transcript" && msg.text) {
             const turnId = msg.turnId ?? activeTurnIdRef.current;
             const userMsg: ChatMessage = {
-              id: `user-${Date.now()}`,
+              id: `user-${turnId}`,
               sender: "user",
               text: msg.text,
               timestamp: formatTime(),
             };
             const botMsgId = `bot-${turnId}`;
             activeStreamMsgIdRef.current = botMsgId;
+            turnStartedAtRef.current = Date.now();
             activeTurnPromptRef.current = {
               turnId,
               message: msg.text,
@@ -538,6 +679,7 @@ export default function App() {
                 timestamp: formatTime(),
               },
             ]);
+            persistMessageCloud(userMsg, messagesRef.current.length + 1);
             return;
           }
 
@@ -605,22 +747,32 @@ export default function App() {
             const turnId = msg.turnId ?? activeTurnIdRef.current;
             setIsLoading(false);
             const targetId = activeStreamMsgIdRef.current;
+            let finalizedMsg: ChatMessage | null = null;
             if (targetId) {
+              const existingTarget = messagesRef.current.find((m) => m.id === targetId);
+              finalizedMsg = {
+                id: targetId,
+                sender: "bot",
+                text: msg.reply || existingTarget?.text || "",
+                timestamp: existingTarget?.timestamp || formatTime(),
+                sources:
+                  Array.isArray(msg.sources) && msg.sources.length > 0
+                    ? msg.sources
+                    : undefined,
+                note: msg.searchNote || existingTarget?.note,
+              };
               setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === targetId
-                    ? {
-                        ...m,
-                        text: msg.reply || m.text,
-                        sources:
-                          Array.isArray(msg.sources) && msg.sources.length > 0
-                            ? msg.sources
-                            : undefined,
-                        note: msg.searchNote || m.note,
-                      }
-                    : m
-                )
+                prev.map((m) => (m.id === targetId && finalizedMsg ? finalizedMsg : m))
               );
+              persistMessageCloud(finalizedMsg);
+            }
+            if (authUidRef.current) {
+              void recordUsageLog(
+                authUidRef.current,
+                "chat",
+                "ok",
+                Date.now() - turnStartedAtRef.current
+              ).catch(() => {});
             }
             activeTurnPromptRef.current = null;
             triggerSuccessFlash();
@@ -647,20 +799,28 @@ export default function App() {
             const targetId = activeStreamMsgIdRef.current;
             activeStreamMsgIdRef.current = null;
             activeTurnPromptRef.current = null;
+            const errText =
+              msg.error || "تعذر التواصل مع المساعد حالياً. حاول مرة أخرى.";
             if (targetId) {
+              const existingTarget = messagesRef.current.find((m) => m.id === targetId);
+              const errMsg: ChatMessage = {
+                id: targetId,
+                sender: "bot",
+                text: errText,
+                timestamp: existingTarget?.timestamp || formatTime(),
+                isError: true,
+              };
               setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === targetId
-                    ? {
-                        ...m,
-                        text:
-                          msg.error ||
-                          "تعذر التواصل مع المساعد حالياً. حاول مرة أخرى.",
-                        isError: true,
-                      }
-                    : m
-                )
+                prev.map((m) => (m.id === targetId ? errMsg : m))
               );
+            }
+            if (authUidRef.current) {
+              void recordUsageLog(
+                authUidRef.current,
+                "chat",
+                "error",
+                Date.now() - turnStartedAtRef.current
+              ).catch(() => {});
             }
           }
         } catch {
@@ -702,7 +862,7 @@ export default function App() {
               ) {
                 return;
               }
-              const data = (await res.json()) as {
+              const data = (await res.json().catch(() => ({}))) as {
                 reply?: string;
                 sources?: GroundedSource[];
                 searchNote?: string;
@@ -726,6 +886,7 @@ export default function App() {
               setMessages((prev) =>
                 prev.map((m) => (m.id === pendingTurn.botMsgId ? recoveredMsg : m))
               );
+              persistMessageCloud(recoveredMsg);
               setIsLoading(false);
               triggerSuccessFlash();
               if (settingsRef.current.autoSpeak) {
@@ -792,7 +953,7 @@ export default function App() {
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [resumeVoiceCapture, speakMessage, triggerSuccessFlash]);
+  }, [persistMessageCloud, resumeVoiceCapture, speakMessage, triggerSuccessFlash]);
 
   const cancelOngoingTurn = useCallback(() => {
     stopSpeaking();
@@ -863,6 +1024,7 @@ export default function App() {
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         const botMsgId = `bot-${turnId}`;
         activeStreamMsgIdRef.current = botMsgId;
+        turnStartedAtRef.current = Date.now();
         activeTurnPromptRef.current = {
           turnId,
           message: text,
@@ -882,6 +1044,7 @@ export default function App() {
             timestamp: formatTime(),
           },
         ]);
+        persistMessageCloud(userMsg, messagesRef.current.length + 1);
         setIsLoading(true);
         if (isHandsFreeRef.current) {
           pauseVoiceCapture();
@@ -905,6 +1068,8 @@ export default function App() {
 
       // HTTP Fallback path if WebSocket is reconnecting
       setMessages((prev) => [...prev, userMsg]);
+      persistMessageCloud(userMsg, messagesRef.current.length + 1);
+      turnStartedAtRef.current = Date.now();
       setIsLoading(true);
       setIsListening(false);
       const controller = new AbortController();
@@ -926,7 +1091,7 @@ export default function App() {
           return;
         }
 
-        const data = (await res.json()) as {
+        const data = (await res.json().catch(() => ({}))) as {
           reply?: string;
           sources?: Array<{ title: string; uri: string }>;
           searchNote?: string;
@@ -944,6 +1109,14 @@ export default function App() {
             isError: true,
           };
           setMessages((prev) => [...prev, errorMsg]);
+          if (authUidRef.current) {
+            void recordUsageLog(
+              authUidRef.current,
+              "chat",
+              "error",
+              Date.now() - turnStartedAtRef.current
+            ).catch(() => {});
+          }
           return;
         }
 
@@ -960,6 +1133,15 @@ export default function App() {
         };
 
         setMessages((prev) => [...prev, botMsg]);
+        persistMessageCloud(botMsg, messagesRef.current.length + 1);
+        if (authUidRef.current) {
+          void recordUsageLog(
+            authUidRef.current,
+            "chat",
+            "ok",
+            Date.now() - turnStartedAtRef.current
+          ).catch(() => {});
+        }
         triggerSuccessFlash();
 
         if (settingsRef.current.autoSpeak) {
@@ -985,7 +1167,7 @@ export default function App() {
         }
       }
     },
-    [cancelOngoingTurn, pauseVoiceCapture, speakMessage, triggerSuccessFlash]
+    [cancelOngoingTurn, pauseVoiceCapture, persistMessageCloud, speakMessage, triggerSuccessFlash]
   );
 
   const stopVoiceSession = useCallback(() => {
@@ -1082,12 +1264,28 @@ export default function App() {
               mimeType: audioBlob.type || "audio/webm",
             }),
           });
-          const data = (await res.json()) as { transcript?: string };
+          const data = (await res.json().catch(() => ({}))) as {
+            transcript?: string;
+            error?: string;
+          };
           if (res.ok && data.transcript?.trim()) {
             void handleSendMessage(data.transcript.trim());
           } else {
             setIsLoading(false);
-            if (isHandsFreeRef.current) resumeVoiceCapture();
+            if (!res.ok && data.error) {
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: `stt-err-${Date.now()}`,
+                  sender: "bot",
+                  text: data.error || "تعذر تحويل الصوت إلى نص.",
+                  timestamp: formatTime(),
+                  isError: true,
+                },
+              ]);
+            } else if (isHandsFreeRef.current) {
+              resumeVoiceCapture();
+            }
           }
         } catch {
           setIsLoading(false);
@@ -1414,6 +1612,7 @@ export default function App() {
 
   const handleClearChat = () => {
     cancelOngoingTurn();
+    activeConvIdRef.current = `conv-${Date.now()}`;
     setMessages([createWelcomeMessage()]);
   };
 
@@ -1715,6 +1914,11 @@ export default function App() {
       <SettingsSheet
         open={settingsOpen}
         settings={settings}
+        authUser={authUser}
+        authBusy={authBusy}
+        authError={authError}
+        onSignIn={() => void handleSignIn()}
+        onSignOut={() => void handleSignOut()}
         onClose={() => setSettingsOpen(false)}
         onVoiceChange={(voiceType) =>
           setSettings((prev) => ({ ...prev, voiceType }))

@@ -66,7 +66,10 @@ export function formatGeminiError(err: unknown): {
   message: string;
 } {
   const rawUnsafe = err instanceof Error ? err.message : String(err ?? "");
-  const raw = rawUnsafe.replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED]");
+  const raw = rawUnsafe
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED]")
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]");
+  const lower = raw.toLowerCase();
 
   if (raw.includes("429") || raw.includes("RESOURCE_EXHAUSTED")) {
     return {
@@ -88,19 +91,36 @@ export function formatGeminiError(err: unknown): {
         "مفتاح Gemini API لا يملك الصلاحية المطلوبة. يرجى التحقق من المفتاح في إعدادات المتغيرات.",
     };
   }
-  if (raw.includes("400") || raw.includes("API_KEY_INVALID")) {
+  if (
+    raw.includes("API_KEY_INVALID") ||
+    lower.includes("api key not valid") ||
+    lower.includes("api_key_invalid")
+  ) {
     return {
       status: 400,
       message:
         "مفتاح Gemini API غير صالح. يرجى مراجعة GEMINI_API_KEY في إعدادات المتغيرات.",
     };
   }
+  if (raw.includes("404") || raw.includes("NOT_FOUND")) {
+    return {
+      status: 404,
+      message:
+        "النموذج المطلوب غير متاح حالياً لهذا الحساب. يرجى التحقق من إعدادات النماذج.",
+    };
+  }
+  if (raw.includes("400") || raw.includes("INVALID_ARGUMENT")) {
+    return {
+      status: 400,
+      message: "تعذر معالجة الطلب لأن البيانات المرسلة غير صالحة.",
+    };
+  }
   if (
     raw.includes("AbortError") ||
     raw.includes("TimeoutError") ||
     raw.includes("ETIMEDOUT") ||
-    raw.toLowerCase().includes("timed out") ||
-    raw.toLowerCase().includes("timeout")
+    lower.includes("timed out") ||
+    lower.includes("timeout")
   ) {
     return {
       status: 504,
@@ -112,7 +132,7 @@ export function formatGeminiError(err: unknown): {
     raw.includes("ECONNRESET") ||
     raw.includes("ENOTFOUND") ||
     raw.includes("EAI_AGAIN") ||
-    raw.includes("fetch failed")
+    lower.includes("fetch failed")
   ) {
     return {
       status: 502,
@@ -233,7 +253,7 @@ export async function generateChatWithFallback(
       response = await callModel("gemini-4-hydrogen", augmentedContents, false);
     } catch (err) {
       const parsed = formatGeminiError(err);
-      if (parsed.status === 429 || parsed.status === 503) {
+      if (parsed.status === 429 || parsed.status === 503 || parsed.status === 404) {
         response = await callModel(
           "gemini-3.5-flash-lite",
           augmentedContents,
@@ -261,7 +281,11 @@ export async function generateChatWithFallback(
           );
         } catch (innerErr) {
           const innerParsed = formatGeminiError(innerErr);
-          if (innerParsed.status === 429 || innerParsed.status === 503) {
+          if (
+            innerParsed.status === 429 ||
+            innerParsed.status === 503 ||
+            innerParsed.status === 404
+          ) {
             response = await callModel(
               "gemini-3.5-flash-lite",
               augmentedContents,
@@ -271,7 +295,11 @@ export async function generateChatWithFallback(
             throw innerErr;
           }
         }
-      } else if (parsed.status === 429 || parsed.status === 503) {
+      } else if (
+        parsed.status === 429 ||
+        parsed.status === 503 ||
+        parsed.status === 404
+      ) {
         const augmentedContents = useSearch
           ? await buildWikiAugmented()
           : contents;
@@ -338,5 +366,61 @@ export async function transcribeArabicAudio(
       });
       return (fallbackRes.text || "").trim();
     }
+  }
+}
+
+export async function verifyGeminiConnection(
+  timeoutMs: number = 10_000
+): Promise<
+  | { ok: true; model: string; latencyMs: number }
+  | { ok: false; status: number; message: string }
+> {
+  const clients = getGeminiClients();
+  if (!clients) {
+    return {
+      ok: false,
+      status: 503,
+      message:
+        "مفتاح Gemini API غير مُعدّ في متغيرات البيئة (GEMINI_API_KEY أو GOOGLE_API_KEY).",
+    };
+  }
+
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new Error("TimeoutError")),
+    timeoutMs
+  );
+
+  try {
+    const models = ["gemini-3.5-flash-lite", "gemini-4-hydrogen"] as const;
+    let lastErr: unknown;
+    for (const model of models) {
+      try {
+        const res = await clients.ai.models.generateContent({
+          model,
+          contents: "أجب بكلمة واحدة: جاهز",
+          config: {
+            abortSignal: controller.signal,
+            ...(model === "gemini-4-hydrogen"
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }),
+          },
+        });
+        if ((res.text || "").trim().length > 0) {
+          return { ok: true, model, latencyMs: Date.now() - startedAt };
+        }
+      } catch (err) {
+        lastErr = err;
+        const parsed = formatGeminiError(err);
+        if (parsed.status === 400 || parsed.status === 403) {
+          return { ok: false, status: parsed.status, message: parsed.message };
+        }
+      }
+    }
+    const formatted = formatGeminiError(lastErr);
+    return { ok: false, status: formatted.status, message: formatted.message };
+  } finally {
+    clearTimeout(timer);
   }
 }
