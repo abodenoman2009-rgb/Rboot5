@@ -205,7 +205,9 @@ export function loadPersistedState(rawJson: string | null): PersistedState {
         : "meadow",
       customBackdropDataUrl:
         typeof rawSettings?.customBackdropDataUrl === "string" &&
-        rawSettings.customBackdropDataUrl.startsWith("data:image/")
+        /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(
+          rawSettings.customBackdropDataUrl
+        )
           ? rawSettings.customBackdropDataUrl
           : undefined,
     };

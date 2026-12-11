@@ -633,8 +633,9 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, "dist");
-    app.use(express.static(distPath, { maxAge: "1h" }));
+    app.use(express.static(distPath, { index: false, maxAge: "1h" }));
     app.get("/{*splat}", (_req, res) => {
+      res.setHeader("Cache-Control", "no-cache");
       res.sendFile(path.join(distPath, "index.html"));
     });
   }
@@ -784,6 +785,26 @@ async function startServer() {
       `Rafeeq server listening on 0.0.0.0:${PORT} (env=${envInfo.nodeEnv}, ai=${envInfo.configured ? envInfo.keySource : "missing_key"})`
     );
   });
+
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down server gracefully...`);
+    for (const sock of activeSockets) {
+      try {
+        sock.close(1001, "Server restarting");
+      } catch {
+        // Ignore socket close error
+      }
+    }
+    wss.close(() => {
+      httpServer.close(() => {
+        process.exit(0);
+      });
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
 }
 
 startServer();
