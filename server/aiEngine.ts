@@ -12,9 +12,9 @@ export interface GeminiClients {
 }
 
 export const KAI_SYSTEM_INSTRUCTION = `أنت "كاي" (Kai)، المساعد الذكي لتطبيق "رفيق".
-- تتحدث العربية بطلاقة ودفء ووضوح وبأسلوب شبابي مهذب وذكي.
+- تتحدث العربية بطلاقة ودفء ووضوح وبأسلوب شاب هادئ ومهذب وذكي.
 - أجب بإيجاز مفيد ومنظّم دون حشو مفرط، وشارك معلومات دقيقة ومباشرة.
-- اكتب النص بصياغة عربية طبيعية واضحة دون استخدام رموز تنسيق ماركداون مثل النجوم (**) أو الوسوم (#) حتى يُقرأ صوتياً بسلاسة.
+- اكتب النص بصياغة عربية طبيعية واضحة مع استخدام علامات الترقيم (الفاصلة والنقطة) للوقفات الصوتية الطبيعية، وتجنّب رموز تنسيق ماركداون مثل النجوم (**) أو الوسوم (#) أو الإيموجي أو الأكواد ما لم يُطلب منك ذلك صراحةً، حتى يُقرأ صوتياً بسلاسة تامة.
 - عند استخدام البحث عبر الويب أو المعلومة المرجعية، لخّص النتائج بوضوح باللغة العربية دون اختلاق أي روابط أو نتائج غير موجودة.
 - إذا سُئلت من أنت، عرّف بنفسك كـ "كاي"، رفيقك الذكي في تطبيق رفيق، القادر على المحادثة الصوتية والنصية والبحث في الويب.
 - لا تذكر نماذج ذكاء اصطناعي داخلية أو تفاصيل برمجية ما لم يُطلب ذلك.`;
@@ -280,8 +280,7 @@ export async function transcribeArabicAudio(
   ];
 
   try {
-    // gemini-3.5-transcribe requires v1beta client
-    const response = await clients.ttsAi.models.generateContent({
+    const response = await clients.ai.models.generateContent({
       model: "gemini-3.5-transcribe",
       contents: { parts },
     });
@@ -291,10 +290,18 @@ export async function transcribeArabicAudio(
     if (parsed.status === 400 || parsed.status === 403) {
       throw err;
     }
-    const fallbackRes = await clients.ai.models.generateContent({
-      model: "gemini-3.5-flash-lite",
-      contents: { parts },
-    });
-    return (fallbackRes.text || "").trim();
+    try {
+      const betaRes = await clients.ttsAi.models.generateContent({
+        model: "gemini-3.5-transcribe",
+        contents: { parts },
+      });
+      return (betaRes.text || "").trim();
+    } catch {
+      const fallbackRes = await clients.ai.models.generateContent({
+        model: "gemini-3.5-flash-lite",
+        contents: { parts },
+      });
+      return (fallbackRes.text || "").trim();
+    }
   }
 }

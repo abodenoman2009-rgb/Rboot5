@@ -13,7 +13,7 @@ export const STORAGE_KEY = "rifiq_voice_ui_v1";
 export const DEFAULT_SETTINGS: AppSettings = {
   characterForm: "kid",
   voiceType: "male",
-  speechRate: 1.1,
+  speechRate: 1,
   autoSpeak: true,
   useSearch: true,
   backdropId: "meadow",
@@ -191,7 +191,7 @@ export function loadPersistedState(rawJson: string | null): PersistedState {
       voiceType: rawSettings?.voiceType === "female" ? "female" : "male",
       speechRate: isValidSpeechRate(rawSettings?.speechRate)
         ? rawSettings.speechRate
-        : 1.1,
+        : 1,
       autoSpeak:
         typeof rawSettings?.autoSpeak === "boolean"
           ? rawSettings.autoSpeak

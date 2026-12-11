@@ -130,52 +130,128 @@ async function streamTurnOverWebSocket(
   ];
 
   let ttsSeq = 0;
-  let ttsChain = Promise.resolve();
+  let nextEmitSeq = 0;
+  let activeTtsCount = 0;
+  let sentTtsNotice = false;
+  const pendingLaunchQueue: Array<() => void> = [];
+  const ttsPromises: Promise<void>[] = [];
+  const segmentSlots = new Map<
+    number,
+    { done: boolean; bufferedFrames: Array<Record<string, unknown>> }
+  >();
+
+  const flushOrderedSlots = () => {
+    while (!signal.aborted) {
+      const currentSlot = segmentSlots.get(nextEmitSeq);
+      if (!currentSlot) break;
+      if (currentSlot.bufferedFrames.length > 0) {
+        const frames = currentSlot.bufferedFrames.splice(0);
+        for (const frame of frames) {
+          sendWsJson(ws, frame);
+        }
+      }
+      if (currentSlot.done) {
+        segmentSlots.delete(nextEmitSeq);
+        nextEmitSeq += 1;
+      } else {
+        break;
+      }
+    }
+  };
+
+  const emitOrBuffer = (seq: number, payload: Record<string, unknown>) => {
+    if (signal.aborted) return;
+    if (seq === nextEmitSeq) {
+      sendWsJson(ws, payload);
+      return;
+    }
+    const slot = segmentSlots.get(seq);
+    if (slot) {
+      slot.bufferedFrames.push(payload);
+    }
+  };
+
+  const acquireTtsSlot = (): Promise<void> => {
+    if (activeTtsCount < 2) {
+      activeTtsCount += 1;
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      pendingLaunchQueue.push(() => {
+        activeTtsCount += 1;
+        resolve();
+      });
+    });
+  };
+
+  const releaseTtsSlot = () => {
+    activeTtsCount = Math.max(0, activeTtsCount - 1);
+    const next = pendingLaunchQueue.shift();
+    if (next) next();
+  };
 
   const enqueueSpeechSegment = (segmentText: string) => {
     if (!params.autoSpeak || signal.aborted) return;
     const seq = ttsSeq++;
     const voiceType = params.voiceType === "female" ? "female" : "male";
+    segmentSlots.set(seq, { done: false, bufferedFrames: [] });
 
-    ttsChain = ttsChain.then(() =>
-      generateStreamingTtsSegment(
-        clients.ttsAi,
-        seq,
-        segmentText,
-        voiceType,
-        signal,
-        {
-          onAudioClip: (segmentSeq, text, audioBase64, mimeType) => {
-            sendWsJson(ws, {
-              type: "audio_clip",
-              turnId: params.turnId,
-              seq: segmentSeq,
-              text,
-              audioBase64,
-              mimeType,
-            });
-          },
-          onPcmChunk: (segmentSeq, pcmBase64, rate) => {
-            sendWsJson(ws, {
-              type: "audio_pcm",
-              turnId: params.turnId,
-              seq: segmentSeq,
-              data: pcmBase64,
-              rate,
-            });
-          },
-          onBrowserFallback: (segmentSeq, text) => {
-            sendWsJson(ws, {
-              type: "speech_segment",
-              turnId: params.turnId,
-              seq: segmentSeq,
-              text,
-              useBrowserTts: true,
-            });
-          },
-        }
-      )
-    );
+    const task = (async () => {
+      await acquireTtsSlot();
+      try {
+        if (signal.aborted) return;
+        await generateStreamingTtsSegment(
+          clients.ttsAi,
+          seq,
+          segmentText,
+          voiceType,
+          signal,
+          {
+            onAudioClip: (segmentSeq, text, audioBase64, mimeType) => {
+              emitOrBuffer(segmentSeq, {
+                type: "audio_clip",
+                turnId: params.turnId,
+                seq: segmentSeq,
+                text,
+                audioBase64,
+                mimeType,
+              });
+            },
+            onPcmChunk: (segmentSeq, pcmBase64, rate) => {
+              emitOrBuffer(segmentSeq, {
+                type: "audio_pcm",
+                turnId: params.turnId,
+                seq: segmentSeq,
+                data: pcmBase64,
+                rate,
+              });
+            },
+            onUnavailable: (segmentSeq, _text, reason) => {
+              if (!sentTtsNotice) {
+                sentTtsNotice = true;
+                emitOrBuffer(segmentSeq, {
+                  type: "tts_notice",
+                  turnId: params.turnId,
+                  seq: segmentSeq,
+                  reason,
+                  message:
+                    reason === "missing_key"
+                      ? "الصوت الطبيعي غير مفعّل لأن مفتاح Gemini API غير مُعدّ."
+                      : "تعذر تشغيل الصوت الطبيعي عالي الجودة مؤقتاً.",
+                });
+              }
+            },
+          }
+        );
+      } finally {
+        releaseTtsSlot();
+        const slot = segmentSlots.get(seq);
+        if (slot) slot.done = true;
+        flushOrderedSlots();
+      }
+    })();
+
+    ttsPromises.push(task);
   };
 
   try {
@@ -202,7 +278,11 @@ async function streamTurnOverWebSocket(
             fullText,
           });
 
-          const split = extractReadySpeechSegments(speechBuffer, false);
+          const splitOpts =
+            ttsSeq === 0
+              ? { minSentenceChars: 14, minClauseChars: 48, maxChars: 115 }
+              : { minSentenceChars: 45, minClauseChars: 140, maxChars: 260 };
+          const split = extractReadySpeechSegments(speechBuffer, false, splitOpts);
           speechBuffer = split.remainder;
           for (const seg of split.segments) {
             enqueueSpeechSegment(seg);
@@ -229,7 +309,11 @@ async function streamTurnOverWebSocket(
 
     if (signal.aborted) return;
 
-    const flushed = extractReadySpeechSegments(speechBuffer, true);
+    const flushed = extractReadySpeechSegments(speechBuffer, true, {
+      minSentenceChars: 14,
+      minClauseChars: 48,
+      maxChars: 260,
+    });
     for (const seg of flushed.segments) {
       enqueueSpeechSegment(seg);
     }
@@ -270,11 +354,13 @@ async function streamTurnOverWebSocket(
       searchNote,
     });
 
-    await ttsChain;
+    await Promise.allSettled(ttsPromises);
+    flushOrderedSlots();
     if (!signal.aborted) {
       sendWsJson(ws, {
         type: "tts_done",
         turnId: params.turnId,
+        totalSegments: ttsSeq,
       });
     }
   } catch (err) {

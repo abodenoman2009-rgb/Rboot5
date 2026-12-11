@@ -56,7 +56,7 @@ test("searchService validates grounding URLs and builds safe fallback sources", 
   assert.equal(fallback.length, 2);
 });
 
-test("ttsService splits long Arabic text cleanly and reports model cascade health", async () => {
+test("ttsService splits long Arabic text cleanly and reports Gemini TTS health", async () => {
   const { getTtsHealth, splitArabicTtsChunks } = await import("./ttsService.ts");
 
   const chunks = splitArabicTtsChunks(
@@ -67,6 +67,7 @@ test("ttsService splits long Arabic text cleanly and reports model cascade healt
   assert.ok(chunks.every((c) => c.length <= 60));
 
   const health = getTtsHealth();
+  assert.equal(health.provider, "gemini-tts");
   assert.deepEqual(health.models, [
     "gemini-3.8-flash-lite-tts",
     "gemini-3.8-flash-tts",
@@ -75,23 +76,49 @@ test("ttsService splits long Arabic text cleanly and reports model cascade healt
   assert.equal(health.voices.female, "Kore");
 });
 
+test("PcmStreamNormalizer aligns odd-byte PCM chunks and strips RIFF header safely", async () => {
+  const { PcmStreamNormalizer } = await import("./ttsService.ts");
+  const norm = new PcmStreamNormalizer();
 
-test("ttsService splits long Arabic text cleanly and reports model cascade health", async () => {
-  const { getTtsHealth, splitArabicTtsChunks } = await import("./ttsService.ts");
+  // Build 44-byte RIFF header + 3 bytes of PCM (1.5 samples -> odd byte!)
+  const riff = Buffer.alloc(44, 0);
+  riff.write("RIFF", 0, "ascii");
+  const firstPayload = Buffer.concat([riff, Buffer.from([0x10, 0x20, 0x30])]);
+  const out1 = norm.pushBase64(firstPayload.toString("base64"));
+  assert.ok(out1);
+  assert.deepEqual(Buffer.from(out1, "base64"), Buffer.from([0x10, 0x20]));
 
-  const chunks = splitArabicTtsChunks(
-    "مرحباً يا صديقي! هذه جملة عربية طويلة للتأكد من تقسيم النص الصوتي بشكل سليم وواضح دون قطع الكلمات أو فقدان المعنى عند التشغيل.",
-    60
+  // Next chunk starts with 1 byte, combining with carried 0x30 to form [0x30, 0x40]
+  const out2 = norm.pushBase64(Buffer.from([0x40]).toString("base64"));
+  assert.ok(out2);
+  assert.deepEqual(Buffer.from(out2, "base64"), Buffer.from([0x30, 0x40]));
+});
+
+test("ttsService reports unavailable notice transparently instead of silent robotic fallback", async () => {
+  const { generateStreamingTtsSegment, synthesizeUnaryTts } = await import(
+    "./ttsService.ts"
   );
-  assert.ok(chunks.length >= 2);
-  assert.ok(chunks.every((c) => c.length <= 60));
 
-  const health = getTtsHealth();
-  assert.deepEqual(health.models, [
-    "gemini-3.8-flash-lite-tts",
-    "gemini-3.8-flash-tts",
-  ]);
-  assert.equal(health.voices.male, "Puck");
-  assert.equal(health.voices.female, "Kore");
+  const unary = await synthesizeUnaryTts(null, "مرحباً يا صديقي", "male");
+  assert.equal("reason" in unary, true);
+  if ("reason" in unary) {
+    assert.equal(unary.fallback, true);
+    assert.equal(unary.reason, "missing_key");
+    assert.ok(unary.message.length > 0);
+  }
+
+  let unavailableReason = "";
+  const ac = new AbortController();
+  await generateStreamingTtsSegment(null, 0, "أهلاً بك", "male", ac.signal, {
+    onAudioClip: () => {
+      assert.fail("Should not emit audio clip without TTS provider");
+    },
+    onPcmChunk: () => {
+      assert.fail("Should not emit PCM without TTS provider");
+    },
+    onUnavailable: (_seq, _text, reason) => {
+      unavailableReason = reason;
+    },
+  });
+  assert.equal(unavailableReason, "missing_key");
 });
-

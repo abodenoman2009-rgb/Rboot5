@@ -16,7 +16,7 @@ interface SettingsSheetProps {
 
 const SPEED_OPTIONS: Array<{ rate: SpeechRate; label: string }> = [
   { rate: 0.9, label: "بطيء" },
-  { rate: 1.1, label: "عادي" },
+  { rate: 1, label: "عادي" },
   { rate: 1.3, label: "سريع" },
 ];
 
@@ -111,7 +111,7 @@ export function SettingsSheet({
               {SPEED_OPTIONS.map((opt) => {
                 const isSelected =
                   settings.speechRate === opt.rate ||
-                  (opt.rate === 1.1 && settings.speechRate === 1) ||
+                  (opt.rate === 1 && settings.speechRate === 1.1) ||
                   (opt.rate === 0.9 && settings.speechRate === 0.8);
                 return (
                   <button

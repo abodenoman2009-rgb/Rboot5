@@ -85,3 +85,48 @@ test("isDuplicateFinalTranscript suppresses rapid duplicates within window", () 
   assert.equal(isDuplicateFinalTranscript("مرحباً", 1000, "مرحباً", 4000), false);
   assert.equal(isDuplicateFinalTranscript("مرحباً", 1000, "كيف حالك", 1500), false);
 });
+
+test("cleanSpeechText strips fenced code blocks, markdown links, and technical symbols", () => {
+  const raw =
+    "إليك الحل ببساطة [اقرأ الدليل](https://example.com):\n```ts\nconst x = 1 + 2;\nconsole.log(x);\n```\nوالنتيجة النهائية ممتازة..";
+  assert.equal(
+    cleanSpeechText(raw),
+    "إليك الحل ببساطة اقرأ الدليل: والنتيجة النهائية ممتازة."
+  );
+});
+
+test("extractReadySpeechSegments holds open code fences during streaming and supports larger batch sizes", () => {
+  const streaming = extractReadySpeechSegments(
+    "هذه مقدمة سريعة. ```js\nconst a = 1;",
+    false
+  );
+  assert.deepEqual(streaming.segments, ["هذه مقدمة سريعة."]);
+  assert.ok(streaming.remainder.startsWith("```js"));
+
+  const longSmooth = extractReadySpeechSegments(
+    "هذه فقرة طويلة متصلة تشرح موضوعاً علمياً مهماً وتحتوي على عدة أفكار مترابطة بسلاسة تامة دون توقف مفاجئ حتى تصل إلى الحد الأقصى المطلوب للنطق الطبيعي.",
+    false,
+    { minSentenceChars: 45, minClauseChars: 140, maxChars: 260 }
+  );
+  assert.equal(longSmooth.segments.length, 1);
+});
+
+test("timeScaleFloat32Pcm preserves length at 1.0x and scales cleanly at 0.9x and 1.3x", async () => {
+  const { timeScaleFloat32Pcm } = await import("./audioSessionManager");
+  const sine = new Float32Array(4096);
+  for (let i = 0; i < sine.length; i++) {
+    sine[i] = Math.sin((2 * Math.PI * 220 * i) / 24000) * 0.5;
+  }
+
+  const same = timeScaleFloat32Pcm(sine, 1);
+  assert.equal(same.length, sine.length);
+
+  const slower = timeScaleFloat32Pcm(sine, 0.9);
+  assert.ok(slower.length > sine.length);
+  assert.ok(slower.every((v) => Number.isFinite(v)));
+
+  const faster = timeScaleFloat32Pcm(sine, 1.3);
+  assert.ok(faster.length < sine.length);
+  assert.ok(faster.every((v) => Number.isFinite(v)));
+});
+

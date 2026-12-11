@@ -3,6 +3,12 @@ export interface SpeechSegmentResult {
   remainder: string;
 }
 
+export interface SpeechSegmentOptions {
+  minSentenceChars?: number;
+  minClauseChars?: number;
+  maxChars?: number;
+}
+
 export interface VadState {
   speaking: boolean;
   speechStartedAt: number;
@@ -17,31 +23,72 @@ export interface VadStepOutput {
 }
 
 export function cleanSpeechText(text: string): string {
-  return text
-    .replace(/https?:\/\/\S+/g, " ")
-    .replace(/[*_`#>~|•▪◦]/g, " ")
-    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, " ")
-    .replace(/(\d+)\s*%/g, "$1 بالمئة")
-    .replace(/°\s*[cCم]/g, " درجة مئوية")
-    .replace(/\s+/g, " ")
-    .trim();
+  return (
+    text
+      // Strip fenced code blocks completely so code syntax is never read aloud
+      .replace(/```[\s\S]*?```/g, " ")
+      // Unwrap markdown links [label](url) -> keep readable label
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, "$1")
+      // Strip bare URLs
+      .replace(/https?:\/\/\S+/g, " ")
+      // Strip inline code spans that look like technical identifiers/syntax
+      .replace(/`([^`]+)`/g, (_match, inner: string) =>
+        /[{}()[\];=<>\\/_]/.test(inner) ? " " : ` ${inner} `
+      )
+      // Remove markdown/formatting symbols and bullet glyphs
+      .replace(/[*_`#>~|•▪◦]/g, " ")
+      // Remove standalone code-like symbols
+      .replace(/[{}\[\]<>\\]/g, " ")
+      // Remove emojis and pictographs
+      .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, " ")
+      // Natural Arabic unit pronunciation
+      .replace(/(\d+)\s*%/g, "$1 بالمئة")
+      .replace(/°\s*[cCم]/g, " درجة مئوية")
+      // Collapse repeated punctuation for natural pauses
+      .replace(/([.؟!،؛])\1+/g, "$1")
+      .replace(/\s+/g, " ")
+      .trim()
+  );
 }
 
 /**
  * Splits a streaming LLM text buffer into natural speakable chunks so TTS
- * starts on the very first clause/sentence (~300-600ms) while later sentences
- * continue streaming in parallel.
+ * starts on the very first sentence rapidly while subsequent segments batch
+ * larger semantic clauses for smooth, continuous prosody without API spam.
  */
 export function extractReadySpeechSegments(
   rawBuffer: string,
-  flush: boolean = false
+  flush: boolean = false,
+  options: SpeechSegmentOptions = {}
 ): SpeechSegmentResult {
-  let working = rawBuffer.replace(/[*_`#>~]/g, "");
+  const minSentenceChars = options.minSentenceChars ?? 10;
+  const minClauseChars = options.minClauseChars ?? 36;
+  const maxChars = options.maxChars ?? 95;
+
+  // Strip completed fenced code blocks and pause segmentation if an open ``` fence is mid-stream
+  let working = rawBuffer.replace(/```[\s\S]*?```/g, " ");
+  const openFenceIdx = working.indexOf("```");
+  let heldOpenFence = "";
+  if (openFenceIdx !== -1 && !flush) {
+    heldOpenFence = working.slice(openFenceIdx);
+    working = working.slice(0, openFenceIdx);
+  } else if (openFenceIdx !== -1 && flush) {
+    working = working.slice(0, openFenceIdx);
+  }
+
+  working = working.replace(/[*_`#>~]/g, "");
   const segments: string[] = [];
 
+  const sentenceRegex = new RegExp(
+    `^(.{${minSentenceChars},}?[.؟!۔\\n]+)(?:\\s+|$)`
+  );
+  const clauseRegex = new RegExp(
+    `^(.{${minClauseChars},}?[،,;؛])(?:\\s+|$)`
+  );
+
   while (working.length > 0) {
-    // 1. Look for strong sentence boundary (. ؟ ! ۔ newline) after at least 10 chars
-    const sentenceMatch = working.match(/^(.{10,}?[.؟!۔\n]+)(?:\s+|$)/);
+    // 1. Strong sentence boundary (. ؟ ! ۔ newline)
+    const sentenceMatch = working.match(sentenceRegex);
     if (sentenceMatch) {
       const candidate = cleanSpeechText(sentenceMatch[1]);
       if (candidate.length > 0) {
@@ -51,8 +98,8 @@ export function extractReadySpeechSegments(
       continue;
     }
 
-    // 2. Look for Arabic/English comma pause once chunk is >= 36 chars for faster first-audio latency
-    const clauseMatch = working.match(/^(.{36,}?[،,;؛])(?:\s+|$)/);
+    // 2. Natural comma/semicolon pause once chunk meets minimum clause length
+    const clauseMatch = working.match(clauseRegex);
     if (clauseMatch) {
       const candidate = cleanSpeechText(clauseMatch[1]);
       if (candidate.length > 0) {
@@ -62,11 +109,12 @@ export function extractReadySpeechSegments(
       continue;
     }
 
-    // 3. Hard cap at ~95 chars on a word boundary so long unpunctuated streams still speak rapidly
-    if (working.length >= 95) {
-      const slice = working.slice(0, 95);
+    // 3. Hard cap at maxChars on a word boundary so unpunctuated streams never stall
+    if (working.length >= maxChars) {
+      const slice = working.slice(0, maxChars);
       const lastSpace = slice.lastIndexOf(" ");
-      const splitIdx = lastSpace >= 40 ? lastSpace : 95;
+      const minWordBreak = Math.min(40, Math.floor(maxChars * 0.4));
+      const splitIdx = lastSpace >= minWordBreak ? lastSpace : maxChars;
       const candidate = cleanSpeechText(working.slice(0, splitIdx));
       if (candidate.length > 0) {
         segments.push(candidate);
@@ -88,7 +136,7 @@ export function extractReadySpeechSegments(
 
   return {
     segments,
-    remainder: working,
+    remainder: `${working}${heldOpenFence}`,
   };
 }
 

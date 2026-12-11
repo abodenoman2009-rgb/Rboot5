@@ -81,10 +81,13 @@ interface WsServerMessage {
     | "audio_wav"
     | "audio_clip"
     | "speech_segment"
+    | "tts_notice"
     | "done"
     | "tts_done"
     | "error";
   turnId?: number;
+  seq?: number;
+  totalSegments?: number;
   text?: string;
   delta?: string;
   fullText?: string;
@@ -95,6 +98,8 @@ interface WsServerMessage {
   reply?: string;
   sources?: GroundedSource[];
   searchNote?: string;
+  reason?: string;
+  message?: string;
   error?: string;
 }
 
@@ -141,19 +146,28 @@ export default function App() {
   const wsBackoffRef = useRef(500);
   const activeTurnIdRef = useRef(0);
   const activeStreamMsgIdRef = useRef<string | null>(null);
+  const activeTurnPromptRef = useRef<{
+    turnId: number;
+    message: string;
+    history: Array<{ role: "user" | "model"; text: string }>;
+    useSearch: boolean;
+    botMsgId: string;
+  } | null>(null);
   const chatAbortRef = useRef<AbortController | null>(null);
 
   // Unified AudioSessionManager + TTS request abort ref
   const audioMgrRef = useRef<AudioSessionManager | null>(null);
   const ttsAbortRef = useRef<AbortController | null>(null);
 
-  // Continuous Listening, VAD & Barge-In refs
+  // Continuous Listening, VAD & Mobile-Safe Capture refs
   const micStreamRef = useRef<MediaStream | null>(null);
   const vadCtxRef = useRef<AudioContext | null>(null);
   const vadIntervalRef = useRef<number | null>(null);
   const vadStateRef = useRef(createInitialVadState());
-  const bargeInFramesRef = useRef(0);
+  const vadSpeechDetectedRef = useRef(false);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const startRecognitionRef = useRef<(() => void) | null>(null);
+  const startCompressedRecorderRef = useRef<(() => void) | null>(null);
   const interimTextRef = useRef("");
   const lastCommittedRef = useRef({ text: "", at: 0 });
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -234,16 +248,70 @@ export default function App() {
     }, 1500);
   }, []);
 
+  const pauseVoiceCapture = useCallback(() => {
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.onend = null;
+        recognitionRef.current.stop();
+      } catch {
+        // Ignore stop error
+      }
+      recognitionRef.current = null;
+    }
+    if (
+      mediaRecorderRef.current &&
+      mediaRecorderRef.current.state === "recording"
+    ) {
+      suppressNextRecordSendRef.current = true;
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // Ignore stop error
+      }
+      mediaRecorderRef.current = null;
+    }
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach((track) => {
+        track.enabled = false;
+      });
+    }
+    setIsListening(false);
+  }, []);
+
+  const resumeVoiceCapture = useCallback(() => {
+    if (!isHandsFreeRef.current) return;
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach((track) => {
+        track.enabled = true;
+      });
+    }
+    vadStateRef.current = createInitialVadState();
+    vadSpeechDetectedRef.current = false;
+    setIsListening(true);
+    if (startRecognitionRef.current && !recognitionRef.current) {
+      startRecognitionRef.current();
+    } else if (
+      startCompressedRecorderRef.current &&
+      (!mediaRecorderRef.current ||
+        mediaRecorderRef.current.state === "inactive")
+    ) {
+      startCompressedRecorderRef.current();
+    }
+  }, []);
+
   // Initialize single unified AudioSessionManager once
   if (!audioMgrRef.current) {
     audioMgrRef.current = new AudioSessionManager({
       onSpeakingChange: (speaking, messageId) => {
         setIsSpeaking(speaking);
         setSpeakingMessageId(messageId);
+        if (speaking && isHandsFreeRef.current) {
+          pauseVoiceCapture();
+        }
       },
       onAllFinished: () => {
-        if (isHandsFreeRef.current) {
-          setIsListening(true);
+        if (isHandsFreeRef.current && !isLoadingRef.current) {
+          resumeVoiceCapture();
         }
       },
     });
@@ -308,11 +376,16 @@ export default function App() {
       stopSpeaking();
       const targetVoice = voiceOverride ?? settingsRef.current.voiceType;
       const targetRate = rateOverride ?? settingsRef.current.speechRate;
+      const speakTurnId = ++activeTurnIdRef.current;
       const controller = new AbortController();
       ttsAbortRef.current = controller;
 
+      audioMgrRef.current?.beginTurn(speakTurnId, true);
       setIsSpeaking(true);
       setSpeakingMessageId(message.id);
+
+      let unavailableNotice =
+        "تعذر تشغيل الصوت الطبيعي عالي الجودة مؤقتاً. تأكد من الاتصال ومفتاح الخدمة.";
 
       try {
         const res = await fetch("/api/tts", {
@@ -325,7 +398,9 @@ export default function App() {
           }),
         });
 
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || activeTurnIdRef.current !== speakTurnId) {
+          return;
+        }
 
         if (res.ok) {
           const data = (await res.json()) as {
@@ -333,18 +408,23 @@ export default function App() {
             mimeType?: string;
             clips?: Array<{ audioBase64: string; mimeType: string }>;
             fallback?: boolean;
+            message?: string;
           };
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted || activeTurnIdRef.current !== speakTurnId) {
+            return;
+          }
 
           if (Array.isArray(data.clips) && data.clips.length > 0) {
             for (const clip of data.clips) {
               audioMgrRef.current?.enqueueAudioClip(
                 clip.audioBase64,
-                clip.mimeType || "audio/mpeg",
+                clip.mimeType || "audio/wav",
                 message.id,
-                targetRate
+                targetRate,
+                speakTurnId
               );
             }
+            audioMgrRef.current?.setStreamFinished(true, speakTurnId);
             return;
           }
 
@@ -353,21 +433,33 @@ export default function App() {
               data.audioBase64,
               data.mimeType || "audio/wav",
               message.id,
-              targetRate
+              targetRate,
+              speakTurnId
             );
+            audioMgrRef.current?.setStreamFinished(true, speakTurnId);
             return;
+          }
+
+          if (data.message) {
+            unavailableNotice = data.message;
           }
         }
       } catch {
         if (controller.signal.aborted) return;
       }
 
-      if (controller.signal.aborted) return;
-      audioMgrRef.current?.enqueueBrowserSpeech(
-        message.text,
-        message.id,
-        targetVoice,
-        targetRate
+      if (controller.signal.aborted || activeTurnIdRef.current !== speakTurnId) {
+        return;
+      }
+
+      // Never silently switch to a robotic fallback voice; notify user transparently
+      audioMgrRef.current?.setStreamFinished(true, speakTurnId);
+      setIsSpeaking(false);
+      setSpeakingMessageId(null);
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === message.id ? { ...m, note: unavailableNotice } : m
+        )
       );
     },
     [stopSpeaking]
@@ -419,14 +511,23 @@ export default function App() {
           }
 
           if (msg.type === "transcript" && msg.text) {
+            const turnId = msg.turnId ?? activeTurnIdRef.current;
             const userMsg: ChatMessage = {
               id: `user-${Date.now()}`,
               sender: "user",
               text: msg.text,
               timestamp: formatTime(),
             };
-            const botMsgId = `bot-${msg.turnId ?? Date.now()}`;
+            const botMsgId = `bot-${turnId}`;
             activeStreamMsgIdRef.current = botMsgId;
+            activeTurnPromptRef.current = {
+              turnId,
+              message: msg.text,
+              history: buildApiHistory(messagesRef.current),
+              useSearch: settingsRef.current.useSearch,
+              botMsgId,
+            };
+            audioMgrRef.current?.beginTurn(turnId, settingsRef.current.autoSpeak);
             setMessages((prev) => [
               ...prev,
               userMsg,
@@ -442,7 +543,7 @@ export default function App() {
 
           if (msg.type === "empty_transcript") {
             setIsLoading(false);
-            if (isHandsFreeRef.current) setIsListening(true);
+            if (isHandsFreeRef.current) resumeVoiceCapture();
             return;
           }
 
@@ -458,11 +559,13 @@ export default function App() {
           }
 
           if (msg.type === "audio_pcm" && msg.data) {
-            const targetId = activeStreamMsgIdRef.current || `bot-${msg.turnId}`;
+            const turnId = msg.turnId ?? activeTurnIdRef.current;
+            const targetId = activeStreamMsgIdRef.current || `bot-${turnId}`;
             audioMgrRef.current?.schedulePcmChunk(
               msg.data,
               msg.rate || 24000,
-              targetId
+              targetId,
+              turnId
             );
             return;
           }
@@ -471,28 +574,35 @@ export default function App() {
             (msg.type === "audio_clip" || msg.type === "audio_wav") &&
             msg.audioBase64
           ) {
-            const targetId = activeStreamMsgIdRef.current || `bot-${msg.turnId}`;
+            const turnId = msg.turnId ?? activeTurnIdRef.current;
+            const targetId = activeStreamMsgIdRef.current || `bot-${turnId}`;
             audioMgrRef.current?.enqueueAudioClip(
               msg.audioBase64,
               msg.mimeType || "audio/wav",
               targetId,
-              settingsRef.current.speechRate
+              settingsRef.current.speechRate,
+              turnId
             );
             return;
           }
 
-          if (msg.type === "speech_segment" && msg.text) {
-            const targetId = activeStreamMsgIdRef.current || `bot-${msg.turnId}`;
-            audioMgrRef.current?.enqueueBrowserSpeech(
-              msg.text,
-              targetId,
-              settingsRef.current.voiceType,
-              settingsRef.current.speechRate
+          if (msg.type === "tts_notice") {
+            const turnId = msg.turnId ?? activeTurnIdRef.current;
+            const targetId = activeStreamMsgIdRef.current || `bot-${turnId}`;
+            const noticeText =
+              msg.message ||
+              "تعذر تشغيل الصوت الطبيعي عالي الجودة مؤقتاً.";
+            audioMgrRef.current?.setStreamFinished(true, turnId);
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === targetId ? { ...m, note: noticeText } : m
+              )
             );
             return;
           }
 
           if (msg.type === "done" && msg.reply) {
+            const turnId = msg.turnId ?? activeTurnIdRef.current;
             setIsLoading(false);
             const targetId = activeStreamMsgIdRef.current;
             if (targetId) {
@@ -506,30 +616,37 @@ export default function App() {
                           Array.isArray(msg.sources) && msg.sources.length > 0
                             ? msg.sources
                             : undefined,
-                        note: msg.searchNote,
+                        note: msg.searchNote || m.note,
                       }
                     : m
                 )
               );
             }
-            activeStreamMsgIdRef.current = null;
+            activeTurnPromptRef.current = null;
             triggerSuccessFlash();
             if (!settingsRef.current.autoSpeak) {
-              audioMgrRef.current?.setStreamFinished(true);
+              audioMgrRef.current?.setStreamFinished(true, turnId);
+              if (isHandsFreeRef.current) {
+                resumeVoiceCapture();
+              }
             }
             return;
           }
 
           if (msg.type === "tts_done") {
-            audioMgrRef.current?.setStreamFinished(true);
+            const turnId = msg.turnId ?? activeTurnIdRef.current;
+            activeStreamMsgIdRef.current = null;
+            audioMgrRef.current?.setStreamFinished(true, turnId);
             return;
           }
 
           if (msg.type === "error") {
+            const turnId = msg.turnId ?? activeTurnIdRef.current;
             setIsLoading(false);
-            audioMgrRef.current?.setStreamFinished(true);
+            audioMgrRef.current?.setStreamFinished(true, turnId);
             const targetId = activeStreamMsgIdRef.current;
             activeStreamMsgIdRef.current = null;
+            activeTurnPromptRef.current = null;
             if (targetId) {
               setMessages((prev) =>
                 prev.map((m) =>
@@ -559,23 +676,85 @@ export default function App() {
         if (wsRef.current === ws) {
           wsRef.current = null;
         }
-        // Recover cleanly if a streaming turn was in progress when socket dropped
-        if (isLoadingRef.current && activeStreamMsgIdRef.current) {
-          const droppedId = activeStreamMsgIdRef.current;
+        // Recover seamlessly over HTTP if a streaming turn was interrupted mid-flight
+        const pendingTurn = activeTurnPromptRef.current;
+        if (isLoadingRef.current && pendingTurn) {
           activeStreamMsgIdRef.current = null;
-          setIsLoading(false);
-          audioMgrRef.current?.setStreamFinished(true);
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === droppedId && !m.text.trim()
-                ? {
-                    ...m,
-                    text: "انقطع الاتصال مؤقتاً أثناء الرد. يتم إعادة الاتصال الآن، حاول مجدداً.",
-                    isError: true,
-                  }
-                : m
-            )
-          );
+          activeTurnPromptRef.current = null;
+          const recoverController = new AbortController();
+          chatAbortRef.current = recoverController;
+
+          void (async () => {
+            try {
+              const res = await fetch("/api/chat", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                signal: recoverController.signal,
+                body: JSON.stringify({
+                  message: pendingTurn.message,
+                  history: pendingTurn.history,
+                  useSearch: pendingTurn.useSearch,
+                }),
+              });
+              if (
+                recoverController.signal.aborted ||
+                activeTurnIdRef.current !== pendingTurn.turnId
+              ) {
+                return;
+              }
+              const data = (await res.json()) as {
+                reply?: string;
+                sources?: GroundedSource[];
+                searchNote?: string;
+                error?: string;
+              };
+              if (!res.ok || !data.reply) {
+                throw new Error(data.error || "http_recovery_failed");
+              }
+
+              const recoveredMsg: ChatMessage = {
+                id: pendingTurn.botMsgId,
+                sender: "bot",
+                text: data.reply,
+                timestamp: formatTime(),
+                sources:
+                  Array.isArray(data.sources) && data.sources.length > 0
+                    ? data.sources
+                    : undefined,
+                note: data.searchNote,
+              };
+              setMessages((prev) =>
+                prev.map((m) => (m.id === pendingTurn.botMsgId ? recoveredMsg : m))
+              );
+              setIsLoading(false);
+              triggerSuccessFlash();
+              if (settingsRef.current.autoSpeak) {
+                void speakMessage(recoveredMsg);
+              } else if (isHandsFreeRef.current) {
+                resumeVoiceCapture();
+              }
+            } catch {
+              if (
+                recoverController.signal.aborted ||
+                activeTurnIdRef.current !== pendingTurn.turnId
+              ) {
+                return;
+              }
+              setIsLoading(false);
+              audioMgrRef.current?.setStreamFinished(true, pendingTurn.turnId);
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === pendingTurn.botMsgId && !m.text.trim()
+                    ? {
+                        ...m,
+                        text: "انقطع الاتصال مؤقتاً أثناء الرد. يتم إعادة الاتصال الآن، حاول مجدداً.",
+                        isError: true,
+                      }
+                    : m
+                )
+              );
+            }
+          })();
         }
         if (!disposed) {
           const delay = wsBackoffRef.current;
@@ -613,11 +792,12 @@ export default function App() {
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [triggerSuccessFlash]);
+  }, [resumeVoiceCapture, speakMessage, triggerSuccessFlash]);
 
   const cancelOngoingTurn = useCallback(() => {
     stopSpeaking();
     activeStreamMsgIdRef.current = null;
+    activeTurnPromptRef.current = null;
     if (chatAbortRef.current) {
       chatAbortRef.current.abort();
       chatAbortRef.current = null;
@@ -679,11 +859,18 @@ export default function App() {
         return;
       }
 
-      // Primary path: persistent WebSocket streaming LLM + sentence-by-sentence TTS
+      // Primary path: persistent WebSocket streaming LLM + ordered PCM TTS
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         const botMsgId = `bot-${turnId}`;
         activeStreamMsgIdRef.current = botMsgId;
-        audioMgrRef.current?.setStreamFinished(!settingsRef.current.autoSpeak);
+        activeTurnPromptRef.current = {
+          turnId,
+          message: text,
+          history: historySnapshot,
+          useSearch: settingsRef.current.useSearch,
+          botMsgId,
+        };
+        audioMgrRef.current?.beginTurn(turnId, settingsRef.current.autoSpeak);
 
         setMessages((prev) => [
           ...prev,
@@ -696,7 +883,11 @@ export default function App() {
           },
         ]);
         setIsLoading(true);
-        setIsListening(false);
+        if (isHandsFreeRef.current) {
+          pauseVoiceCapture();
+        } else {
+          setIsListening(false);
+        }
 
         wsRef.current.send(
           JSON.stringify({
@@ -794,11 +985,13 @@ export default function App() {
         }
       }
     },
-    [cancelOngoingTurn, speakMessage, triggerSuccessFlash]
+    [cancelOngoingTurn, pauseVoiceCapture, speakMessage, triggerSuccessFlash]
   );
 
   const stopVoiceSession = useCallback(() => {
     isHandsFreeRef.current = false;
+    startRecognitionRef.current = null;
+    startCompressedRecorderRef.current = null;
     setIsHandsFree(false);
     setIsListening(false);
     setLiveTranscript("");
@@ -856,9 +1049,13 @@ export default function App() {
         if (!base64) return;
 
         const turnId = ++activeTurnIdRef.current;
-        audioMgrRef.current?.setStreamFinished(!settingsRef.current.autoSpeak);
+        audioMgrRef.current?.beginTurn(turnId, settingsRef.current.autoSpeak);
         setIsLoading(true);
-        setIsListening(false);
+        if (isHandsFreeRef.current) {
+          pauseVoiceCapture();
+        } else {
+          setIsListening(false);
+        }
 
         if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
           wsRef.current.send(
@@ -890,16 +1087,16 @@ export default function App() {
             void handleSendMessage(data.transcript.trim());
           } else {
             setIsLoading(false);
-            if (isHandsFreeRef.current) setIsListening(true);
+            if (isHandsFreeRef.current) resumeVoiceCapture();
           }
         } catch {
           setIsLoading(false);
-          if (isHandsFreeRef.current) setIsListening(true);
+          if (isHandsFreeRef.current) resumeVoiceCapture();
         }
       };
       reader.readAsDataURL(audioBlob);
     },
-    [handleSendMessage]
+    [handleSendMessage, pauseVoiceCapture, resumeVoiceCapture]
   );
 
   const reportMicError = useCallback(
@@ -962,45 +1159,37 @@ export default function App() {
         source.connect(analyser);
         const timeDomain = new Float32Array(analyser.fftSize);
         vadStateRef.current = createInitialVadState();
-        bargeInFramesRef.current = 0;
+        vadSpeechDetectedRef.current = false;
 
         vadIntervalRef.current = window.setInterval(() => {
-          if (!isHandsFreeRef.current) return;
+          if (
+            !isHandsFreeRef.current ||
+            isSpeakingRef.current ||
+            isLoadingRef.current
+          ) {
+            return;
+          }
           analyser.getFloatTimeDomainData(timeDomain);
           const rms = computeRmsEnergy(timeDomain);
           const step = stepVad(vadStateRef.current, rms, Date.now(), {
-            isAssistantSpeaking: isSpeakingRef.current,
+            isAssistantSpeaking: false,
           });
           vadStateRef.current = step.state;
-
-          // Instant Barge-In: user speaks over assistant audio
-          if (step.bargeIn) {
-            bargeInFramesRef.current += 1;
-            if (bargeInFramesRef.current >= 2) {
-              bargeInFramesRef.current = 0;
-              cancelOngoingTurn();
-              setIsLoading(false);
-              setIsListening(true);
-            }
-          } else {
-            bargeInFramesRef.current = 0;
+          if (step.isSpeaking) {
+            vadSpeechDetectedRef.current = true;
           }
 
-          // End-of-speech auto-commit
-          if (step.shouldCommit && !isSpeakingRef.current) {
-            if (SpeechRec && interimTextRef.current.trim()) {
-              const spoken = interimTextRef.current.trim();
-              interimTextRef.current = "";
-              setLiveTranscript("");
-              void handleSendMessage(spoken);
-            } else if (
-              !SpeechRec &&
-              mediaRecorderRef.current &&
-              mediaRecorderRef.current.state === "recording"
-            ) {
-              suppressNextRecordSendRef.current = false;
-              mediaRecorderRef.current.stop();
-            }
+          // Use VAD silence auto-commit ONLY for MediaRecorder fallback (SpeechRecognition commits naturally)
+          if (
+            step.shouldCommit &&
+            !SpeechRec &&
+            vadSpeechDetectedRef.current &&
+            mediaRecorderRef.current &&
+            mediaRecorderRef.current.state === "recording"
+          ) {
+            vadSpeechDetectedRef.current = false;
+            suppressNextRecordSendRef.current = false;
+            mediaRecorderRef.current.stop();
           }
         }, 70);
       } catch (err) {
@@ -1020,27 +1209,34 @@ export default function App() {
 
     if (SpeechRec) {
       const startRecognition = () => {
-        if (!isHandsFreeRef.current) return;
+        if (
+          !isHandsFreeRef.current ||
+          isSpeakingRef.current ||
+          isLoadingRef.current
+        ) {
+          return;
+        }
         const recognition = new SpeechRec();
         recognition.lang = "ar-SA";
         recognition.continuous = true;
         recognition.interimResults = true;
 
         recognition.onstart = () => {
-          if (isHandsFreeRef.current && !isSpeakingRef.current) {
+          if (
+            isHandsFreeRef.current &&
+            !isSpeakingRef.current &&
+            !isLoadingRef.current
+          ) {
             setIsListening(true);
           }
         };
 
-        recognition.onspeechstart = () => {
-          if (isSpeakingRef.current) {
-            cancelOngoingTurn();
-            setIsLoading(false);
-            setIsListening(true);
-          }
-        };
+        recognition.onspeechstart = null;
 
         recognition.onresult = (event) => {
+          if (isSpeakingRef.current || isLoadingRef.current) {
+            return;
+          }
           let finalTranscript = "";
           let interimTranscript = "";
           for (let i = event.resultIndex; i < event.results.length; i++) {
@@ -1053,11 +1249,6 @@ export default function App() {
           }
 
           if (interimTranscript.trim()) {
-            if (isSpeakingRef.current) {
-              cancelOngoingTurn();
-              setIsLoading(false);
-              setIsListening(true);
-            }
             interimTextRef.current = interimTranscript.trim();
             setLiveTranscript(interimTranscript.trim());
           }
@@ -1083,13 +1274,22 @@ export default function App() {
         };
 
         recognition.onend = () => {
-          if (isHandsFreeRef.current) {
+          recognitionRef.current = null;
+          if (
+            isHandsFreeRef.current &&
+            !isSpeakingRef.current &&
+            !isLoadingRef.current
+          ) {
             window.setTimeout(() => {
-              if (isHandsFreeRef.current) {
+              if (
+                isHandsFreeRef.current &&
+                !isSpeakingRef.current &&
+                !isLoadingRef.current
+              ) {
                 startRecognition();
               }
-            }, 120);
-          } else {
+            }, 140);
+          } else if (!isHandsFreeRef.current) {
             setIsListening(false);
           }
         };
@@ -1102,6 +1302,7 @@ export default function App() {
         }
       };
 
+      startRecognitionRef.current = startRecognition;
       startRecognition();
       return;
     }
@@ -1110,7 +1311,14 @@ export default function App() {
     if (micStreamRef.current) {
       const startCompressedRecorder = () => {
         const stream = micStreamRef.current;
-        if (!stream || !isHandsFreeRef.current) return;
+        if (
+          !stream ||
+          !isHandsFreeRef.current ||
+          isSpeakingRef.current ||
+          isLoadingRef.current
+        ) {
+          return;
+        }
 
         const preferredMime = MediaRecorder.isTypeSupported(
           "audio/webm;codecs=opus"
@@ -1123,6 +1331,7 @@ export default function App() {
         });
         audioChunksRef.current = [];
         suppressNextRecordSendRef.current = false;
+        vadSpeechDetectedRef.current = false;
 
         recorder.ondataavailable = (ev) => {
           if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
@@ -1136,9 +1345,17 @@ export default function App() {
           if (!suppressNextRecordSendRef.current && blob.size > 0) {
             sendCompressedVoiceBlob(blob);
           }
-          if (isHandsFreeRef.current) {
+          if (
+            isHandsFreeRef.current &&
+            !isSpeakingRef.current &&
+            !isLoadingRef.current
+          ) {
             window.setTimeout(() => {
-              if (isHandsFreeRef.current && !isSpeakingRef.current) {
+              if (
+                isHandsFreeRef.current &&
+                !isSpeakingRef.current &&
+                !isLoadingRef.current
+              ) {
                 startCompressedRecorder();
               }
             }, 150);
@@ -1149,6 +1366,7 @@ export default function App() {
         recorder.start();
       };
 
+      startCompressedRecorderRef.current = startCompressedRecorder;
       startCompressedRecorder();
     } else {
       reportMicError(
@@ -1182,7 +1400,7 @@ export default function App() {
     if (isSpeaking) {
       cancelOngoingTurn();
       if (isHandsFreeRef.current) {
-        setIsListening(true);
+        resumeVoiceCapture();
       }
       return;
     }
